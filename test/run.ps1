@@ -22,12 +22,13 @@ foreach ($bad in @('VirtualInputManager\s*:', 'SendMouseButton', 'mousemoveabs',
 
 $scenarios = if ($Scenario -ne "") { @($Scenario) } else {
     @('default', 'activated', 'nofiresignal', 'liarfire', 'dryrun', 'prefilled', 'wrongrod', 'nowish',
-      'menu_default', 'menu_preclaimed', 'menu_afterclaim', 'menu_unconfirmed', 'menu_gui_gone', 'menu_dryrun', 'menu_unknown')
+      'menu_default', 'menu_preclaimed', 'menu_afterclaim', 'menu_unconfirmed', 'menu_gui_gone', 'menu_dryrun', 'menu_unknown',
+      'drag')
 }
 
 $bad = 0
 foreach ($sc in $scenarios) {
-    $driveName = if ($sc -like 'menu_*') { "drive_menu.lua" } else { "drive.lua" }
+    $driveName = if ($sc -like 'menu_*') { "drive_menu.lua" } elseif ($sc -eq 'drag') { "drive_drag.lua" } else { "drive.lua" }
     $parts = @(
         (Join-Path $here "harness.lua"),
         (Join-Path $here ("scenario_{0}.lua" -f $sc)),

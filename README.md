@@ -22,7 +22,7 @@ loadstring(game:HttpGet("https://raw.githubusercontent.com/Zonteru/fisch-santale
 Setelah di-execute, muncul menu kecil di kiri atas:
 
 ```
-┌─ SantaLetterAuto ─────────────── [–] ┐
+┌─ SantaLetterAuto · geser ─────── [–] ┐
 │ Wish: tersedia (1)                   │
 │ Status: idle                         │
 │ [ o]  OFF — klik buat jalan          │
@@ -36,6 +36,9 @@ Setelah di-execute, muncul menu kecil di kiri atas:
   Klik toggle saat lagi jalan di-ignore.
 - **Dry run** → jalan sampai semua siap, **berhenti sebelum SIGN** (buat ngetes).
 - **Cek ulang wish** → baca ulang status wish dari GUI SantaLetter.
+- **Geser menu** → tahan title bar (label `SantaLetterAuto · geser`) lalu drag pakai mouse/touch.
+  Posisi di-clamp ke layar dan diingat di `getgenv().SantaAutoMenuPos`, jadi nggak balik ke
+  pojok kiri atas tiap loadstring ulang.
 - **[–]** → lipat/buka menu.
 - Muterin script lagi (loadstring ulang) → menu lama dihapus, run lama dihentikan (token).
 
@@ -79,7 +82,7 @@ Status juga bisa dibaca dari kode: `getgenv().SantaAuto` (`status`, `wish`, `bef
 |---|---|
 | `santa_letter.lua` | script v3: menu + toggle + deteksi wish (paste → EXECUTE / loadstring) |
 | `loader.lua` | one-liner `loadstring` |
-| `test/` | mock datamodel + 15 scenario (`luau.exe`) |
+| `test/` | mock datamodel + 16 scenario (`luau.exe`) |
 | `test/last_run.txt` | log run terakhir (di-ignore git) |
 
 ## Config (opsional, sebelum loadstring)
@@ -140,7 +143,10 @@ powershell -ExecutionPolicy Bypass -File .\run.ps1
   pasca-klaim "Wish Ticket" → `sudah diklaim` + ditolak), `menu_unconfirmed` (teks wish nggak berubah
   → `belum terverifikasi` + toggle berikutnya ditahan), `menu_gui_gone` (GUI SantaLetter ilang →
   dianggap terklaim), `menu_dryrun` (checkbox dry run → berhenti sebelum SIGN → lalu real run),
-  `menu_unknown` (teks wish nggak kebaca → tetap jalan → terverifikasi setelah kirim).
+  `menu_unknown` (teks wish nggak kebaca → tetap jalan → terverifikasi setelah kirim), `drag`
+  (geser menu lewat title bar: mouse + touch, clamp kanan/kiri/atas/bawah, klik kanan nggak
+  mulai drag, saat dilipat clamp pakai tinggi title bar, posisi tersimpan di
+  `env.SantaAutoMenuPos`).
 - Mock meniru live: teks wish ada di `Letter/Status`, pakai rich text `<b>1</b>`, dan kosong sampai
   letter dibuka.
 - `run.ps1` juga nolak kalau script masih nyentuh `VirtualInputManager` / `SendMouseButton` /
@@ -148,7 +154,7 @@ powershell -ExecutionPolicy Bypass -File .\run.ps1
 
 ## Status / catatan live (26 Des 2026)
 
-- **Mock test: lulus semua** (15 scenario, 0 fail).
+- **Mock test: lulus semua** (16 scenario, 0 fail).
 - **Live di Delta/MuMu**: 1 wish dipakai buat tes penuh — buka letter → isi rod → enchant → SIGN →
   Wish Anyways → Send Letter → **wish benar-benar terkirim** (letter reset, `Status` berubah jadi
   teks "Wish Ticket"). Setelah itu reload script → menu baca `Wish: sudah diklaim (0)` dan toggle

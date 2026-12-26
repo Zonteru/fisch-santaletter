@@ -14,6 +14,7 @@ local CLASS_PARENT = {
 local SIGNAL_NAMES = {
     MouseButton1Click = true, MouseButton1Down = true, MouseButton1Up = true,
     Activated = true, MouseButton2Click = true,
+    InputBegan = true, InputChanged = true, InputEnded = true,
 }
 
 local function isGuiClass(cn)

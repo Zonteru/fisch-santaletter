@@ -10,6 +10,8 @@
         - checkbox "Dry run" — berhenti sebelum SIGN (buat ngetes)
         - tombol "Cek ulang wish" — baca ulang status wish dari GUI
         - tombol "–" di title bar buat lipat menu
+        - title bar bisa digeser (drag mouse/touch) buat pindahin menu; posisi diingat di
+          getgenv().SantaAutoMenuPos, jadi nggak balik ke pojok tiap loadstring ulang
     * Deteksi SEBELUM jalan (pas toggle ditekan):
         baca teks wish di GUI SantaLetter (contoh: "You have 1 wish!")
           - ada wish (>=1)      -> jalan
@@ -603,6 +605,14 @@ local function findGuiRoot()
 end
 
 local function destroyOldGui()
+    -- lepas listener input (UserInputService) dari instance lama
+    if type(env.SantaAutoMenuConns) == 'table' then
+        for _, c in ipairs(env.SantaAutoMenuConns) do
+            pcall(function() c:Disconnect() end)
+        end
+    end
+    env.SantaAutoMenuConns = {}
+
     local roots = { pg }
     local ok, hui = pcall(function()
         if type(gethui) == 'function' then return gethui() end
@@ -631,9 +641,17 @@ local function installMenu()
         Enabled = true,
     }, findGuiRoot())
 
+    local posX, posY = 14, 90
+    do
+        local saved = env.SantaAutoMenuPos
+        if type(saved) == 'table' and type(saved.x) == 'number' and type(saved.y) == 'number' then
+            posX, posY = saved.x, saved.y
+        end
+    end
+
     local panel = mk('Frame', {
         Name = 'Panel',
-        Position = UDim2.fromOffset(14, 90),
+        Position = UDim2.fromOffset(posX, posY),
         Size = UDim2.fromOffset(PANEL_W, PANEL_H),
         BackgroundColor3 = COLORS.bg,
         BackgroundTransparency = 0.06,
@@ -649,16 +667,17 @@ local function installMenu()
         BackgroundTransparency = 1,
     }, panel)
 
-    mk('TextLabel', {
+    local titleLabel = mk('TextLabel', {
         Name = 'Title',
         Position = UDim2.fromOffset(12, 0),
         Size = UDim2.new(1, -52, 1, 0),
         BackgroundTransparency = 1,
+        Active = true,
         Font = Enum.Font.GothamBold,
         TextSize = 14,
         TextColor3 = COLORS.text,
         TextXAlignment = Enum.TextXAlignment.Left,
-        Text = 'SantaLetterAuto',
+        Text = 'SantaLetterAuto · geser',
     }, titleBar)
 
     local min = mk('TextButton', {
@@ -782,7 +801,7 @@ local function installMenu()
     tryMk('UICorner', { CornerRadius = UDim.new(0, 6) }, refresh)
 
     return {
-        sg = sg, panel = panel, body = body, min = min,
+        sg = sg, panel = panel, body = body, min = min, title = titleLabel,
         wishLabel = wishLabel, statusLabel = statusLabel,
         toggle = toggle, knob = knob, toggleState = toggleState,
         dryBox = dryBox, refresh = refresh,
@@ -791,6 +810,69 @@ end
 
 destroyOldGui()
 local ui = installMenu()
+
+-- Pindahin menu: tekan & geser TitleBar (label Title) pakai mouse / touch.
+local function viewportSize()
+    local ok, cam = pcall(function() return workspace.CurrentCamera end)
+    if ok and cam then
+        local ok2, vs = pcall(function() return cam.ViewportSize end)
+        if ok2 and vs and vs.X and vs.Y then return vs.X, vs.Y end
+    end
+    local ok3, sz = pcall(function() return ui.sg.AbsoluteSize end)
+    if ok3 and sz and sz.X and sz.Y then return sz.X, sz.Y end
+    return nil, nil
+end
+
+local function installDrag()
+    if not (ui.title and ui.title.InputBegan) then return end
+    local uis = game:GetService('UserInputService')
+    if not (uis and uis.InputChanged and uis.InputEnded) then return end
+
+    local conns = env.SantaAutoMenuConns
+    if type(conns) ~= 'table' then conns = {}; env.SantaAutoMenuConns = conns end
+
+    local function track(sig, fn)
+        local c = sig:Connect(fn)
+        conns[#conns + 1] = c
+        return c
+    end
+
+    local drag = nil -- { input = InputObject, sx, sy = posisi awal, bx, by = posisi panel }
+
+    track(ui.title.InputBegan, function(input)
+        local t = input and input.UserInputType
+        if t ~= Enum.UserInputType.MouseButton1 and t ~= Enum.UserInputType.Touch then return end
+        if not input.Position then return end
+        drag = {
+            input = input,
+            sx = input.Position.X,
+            sy = input.Position.Y,
+            bx = ui.panel.Position.X.Offset,
+            by = ui.panel.Position.Y.Offset,
+        }
+    end)
+
+    track(uis.InputChanged, function(input)
+        if not drag or input ~= drag.input then return end
+        local p = input.Position
+        if not p then return end
+        local px = drag.bx + (p.X - drag.sx)
+        local py = drag.by + (p.Y - drag.sy)
+        local h = ui.body.Visible and PANEL_H or TITLE_H
+        local vw, vh = viewportSize()
+        if vw and vh then
+            px = math.clamp(px, 0, math.max(0, vw - PANEL_W))
+            py = math.clamp(py, 0, math.max(0, vh - h))
+        end
+        ui.panel.Position = UDim2.fromOffset(px, py)
+        env.SantaAutoMenuPos = { x = px, y = py }
+    end)
+
+    track(uis.InputEnded, function(input)
+        if drag and input == drag.input then drag = nil end
+    end)
+end
+pcall(installDrag)
 
 local dryRunState = CONFIG.dryRun and true or false
 
