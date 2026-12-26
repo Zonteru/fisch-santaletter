@@ -21,8 +21,8 @@ foreach ($bad in @('VirtualInputManager\s*:', 'SendMouseButton', 'mousemoveabs',
 }
 
 $scenarios = if ($Scenario -ne "") { @($Scenario) } else {
-    @('default', 'activated', 'nofiresignal', 'dryrun', 'prefilled', 'wrongrod', 'nowish',
-      'menu_default', 'menu_preclaimed', 'menu_unconfirmed', 'menu_gui_gone', 'menu_dryrun', 'menu_unknown')
+    @('default', 'activated', 'nofiresignal', 'liarfire', 'dryrun', 'prefilled', 'wrongrod', 'nowish',
+      'menu_default', 'menu_preclaimed', 'menu_afterclaim', 'menu_unconfirmed', 'menu_gui_gone', 'menu_dryrun', 'menu_unknown')
 }
 
 $bad = 0

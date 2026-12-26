@@ -25,8 +25,14 @@
       Kalau belum terverifikasi, toggle berikutnya ditahan biar nggak dobel pakai wish
       (sampai cek manual / reload script).
 
-  Tombol game tetap diklik lewat signal GUI-nya sendiri (getconnections -> firesignal),
-  TANPA VirtualInputManager / klik layar.
+  Tombol game tetap diklik lewat handler signal GUI-nya sendiri (getconnections ->
+  conn.Function / conn.Fire / firesignal, di task.spawn, dicek efeknya), TANPA
+  VirtualInputManager / klik layar.
+
+  Teks wish live (SantaLetter/Letter/Status, rich text, cuma keisi pas letter kebuka):
+    ada wish : "You have <b>1</b> wish! Finish Santa's questline to earn another"
+    habis    : "Finish Santa's questline in the Winter Village to get a Wish Ticket and wish again"
+  Kalau letter ketutup, script buka dulu sebentar buat baca Status-nya.
 
   Cara pakai (Delta / executor Luau):
     loadstring(game:HttpGet("https://raw.githubusercontent.com/Zonteru/fisch-santaletter/main/santa_letter.lua"))()
@@ -188,36 +194,43 @@ local function hasHandlers(inst, sigName)
     return #list > 0
 end
 
-local function fire(inst, sigName)
-    local okSig, sig = pcall(function() return inst[sigName] end)
-    if not okSig or sig == nil then return false end
-
-    if type(firesignal) == 'function' then
-        local ok = pcall(firesignal, sig)
-        if ok then return true end
-    end
-
-    -- fallback: panggil connection-nya langsung
+--- Daftar cara manggil handler sebuah signal, urut: conn.Function -> conn:Fire -> firesignal.
+--  Catatan live (Delta, tombol opsi PromptConfirmation): firesignal(Activated) "sukses" tapi
+--  handler-nya nggak jalan; panggil conn.Function() langsung yang ngefek. Jadi tiap cara dicoba
+--  bergiliran dan efeknya dicek lewat done() di press().
+local function fireMethods(inst, sigName)
+    local out = {}
     local list = connList(inst, sigName)
     if list then
-        local fired = false
         for _, c in ipairs(list) do
-            local ok = pcall(function()
-                if type(c.Fire) == 'function' then
-                    c:Fire()
-                    fired = true
-                elseif type(c.Function) == 'function' then
-                    c.Function()
-                    fired = true
-                end
-            end)
-            if ok and fired then
-                -- lanjut: bisa >1 connection, semuanya dipanggil seperti klik asli
+            local fn
+            if pcall(function() fn = c.Function end) and type(fn) == 'function' then
+                out[#out + 1] = {
+                    name = 'Function',
+                    run = function() fn() end,
+                }
             end
         end
-        return fired
+        for _, c in ipairs(list) do
+            local fireFn
+            if pcall(function() fireFn = c.Fire end) and type(fireFn) == 'function' then
+                out[#out + 1] = {
+                    name = 'Fire',
+                    run = function() c:Fire() end,
+                }
+            end
+        end
     end
-    return false
+    if type(firesignal) == 'function' then
+        local okSig, sig = pcall(function() return inst[sigName] end)
+        if okSig and sig ~= nil then
+            out[#out + 1] = {
+                name = 'firesignal',
+                run = function() firesignal(sig) end,
+            }
+        end
+    end
+    return out
 end
 
 local function asButton(o)
@@ -231,8 +244,9 @@ local function asButton(o)
     return nil
 end
 
---- Klik tombol lewat signal-nya, lalu tunggu `done()` jadi true.
--- Kalau satu signal nggak ngefek, coba signal berikutnya (tanpa klik layar).
+--- Klik tombol lewat handler signal-nya, lalu tunggu `done()` jadi true.
+-- Tiap signal yang punya handler dicoba satu-satu (Function -> Fire -> firesignal),
+-- dan tiap cara dicek efeknya. Tanpa klik layar.
 local function press(btn, done, label, opts)
     active()
     assert(btn ~= nil, '[SantaAuto] Tombol tidak ditemukan: ' .. tostring(label))
@@ -249,14 +263,20 @@ local function press(btn, done, label, opts)
     for _, sigName in ipairs(CLICK_SIGNALS) do
         active()
         if hasHandlers(button, sigName) then
-            if fire(button, sigName) then
-                tried[#tried + 1] = sigName
-                if not done then
-                    task.wait(per)
-                    return sigName
-                end
-                if waitUntil(done, per) then
-                    return sigName
+            for _, m in ipairs(fireMethods(button, sigName)) do
+                active()
+                -- handler dijalankan di thread sendiri: beberapa handler game yield (mis. SIGN
+                -- nunggu pilihan prompt), kalau dipanggil langsung thread kita ikut ketahan.
+                local ok = pcall(function() task.spawn(m.run) end)
+                tried[#tried + 1] = sigName .. ':' .. m.name .. (ok and '' or '!')
+                if ok then
+                    if not done then
+                        task.wait(per)
+                        return sigName .. ':' .. m.name
+                    end
+                    if waitUntil(done, per) then
+                        return sigName .. ':' .. m.name
+                    end
                 end
             end
         end
@@ -397,25 +417,25 @@ local function parseWishCount(s)
     if not n then n = low:match('(%d+)%s+wishes?') end
     if not n then n = low:match('wishes?%s*[:=]%s*(%d+)') end
     if n then return tonumber(n) end
+    -- Teks asli setelah wish dipakai (live, SantaLetter/Letter/Status):
+    --   "Finish Santa's questline in the Winter Village to get a Wish Ticket and wish again"
     if low:find('no wishes', 1, true) or low:find('no wish left', 1, true)
         or low:find('out of wishes', 1, true) or low:find('wish used', 1, true)
-        or low:find('wish already', 1, true) or low:find('already sent', 1, true) then
+        or low:find('wish already', 1, true) or low:find('already sent', 1, true)
+        or low:find('wish ticket', 1, true) or low:find('wish again', 1, true) then
         return 0
     end
     return nil
 end
 
---- Baca status wish dari GUI SantaLetter. Hasil: { state, count, text, gui, node }
---  state: 'available' | 'claimed' | 'unknown' | 'unavailable'
-local function readWish()
-    local gui = get('SantaLetter')
-    if not gui then
-        return { state = 'unavailable', count = nil, text = '', gui = nil }
-    end
+--- Scan teks wish di dalam GUI SantaLetter (tanpa aksi).
+--  Return foundTable | nil, bestText
+local function scanWish(gui)
     local best = nil
     for _, o in ipairs(gui:GetDescendants()) do
         if isA(o, 'TextLabel') or isA(o, 'TextButton') or isA(o, 'TextBox') then
-            local t = rawText(o)
+            -- txt() buang tag rich text: "You have <b>1</b> wish! ..." -> "You have 1 wish! ..."
+            local t = txt(o)
             if t ~= '' and t:lower():find('wish', 1, true) then
                 local n = parseWishCount(t)
                 if n ~= nil then
@@ -431,14 +451,63 @@ local function readWish()
             end
         end
     end
+    return nil, best
+end
+
+--- Teks status wish ("You have 1 wish! ...") cuma terisi di Letter/Status pas letter kebuka.
+--  Kalau letter ketutup, buka dulu lewat Side/SantasLetter (cuma buka UI; nggak nge-klik SIGN/kirim).
+--  Return true kalau barusan membuka letter.
+local lastOpenTry = -100
+local function openForWish()
+    local gui = get('SantaLetter')
+    if not gui then return false end
+    local letter = gui:FindFirstChild('Letter')
+    local main = letter and letter:FindFirstChild('Main')
+    if shown(main) then return false end
+    local sideBtn = get('SantaLetter/Side/SantasLetter')
+    if not sideBtn then return false end
+    if (os.clock() - lastOpenTry) < 1.5 then return false end
+    lastOpenTry = os.clock()
+    local ok = pcall(press, sideBtn, function()
+        local l = get('SantaLetter/Letter')
+        local m = l and l:FindFirstChild('Main')
+        return shown(m)
+    end, 'baca wish (buka Santa Letter)', { signalWait = 0.5 })
+    return ok == true
+end
+
+--- Baca status wish dari GUI SantaLetter. Hasil: { state, count, text, gui, node }
+--  state: 'available' | 'claimed' | 'unknown' | 'unavailable'
+local function readWish()
+    local gui = get('SantaLetter')
+    if not gui then
+        return { state = 'unavailable', count = nil, text = '', gui = nil }
+    end
+    local found, best = scanWish(gui)
+    if found then return found end
+
+    if openForWish() then
+        -- baru dibuka: tunggu bentar sampai teks Status-nya keisi
+        local deadline = os.clock() + 1.2
+        while os.clock() < deadline do
+            task.wait(CONFIG.pollStep)
+            gui = get('SantaLetter')
+            if not gui then
+                return { state = 'unavailable', count = nil, text = '', gui = nil }
+            end
+            found, best = scanWish(gui)
+            if found then return found end
+        end
+    end
+
     return { state = 'unknown', count = nil, text = best or '', gui = gui }
 end
 
---- Baca wish; kalau GUI SantaLetter belum muncul, tunggu sampai waitFor detik.
+--- Baca wish; kalau GUI SantaLetter / teksnya belum muncul, tunggu sampai waitFor detik.
 local function probeWish(waitFor)
     local deadline = os.clock() + (waitFor or 0)
     local w = readWish()
-    while w.state == 'unavailable' and os.clock() < deadline do
+    while (w.state == 'unavailable' or (w.state == 'unknown' and w.text == '')) and os.clock() < deadline do
         active()
         task.wait(CONFIG.pollStep)
         w = readWish()

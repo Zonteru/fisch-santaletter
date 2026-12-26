@@ -326,9 +326,12 @@ function MOCK.build(opts)
     suggestion.Visible = false
     suggestion.Text = ''
 
-    local wishText = newInstance('TextLabel', 'WishInfo')
+    -- Sama kayak game asli: teks wish ada di Letter/Status, pakai rich text, dan baru
+    -- keisi pas letter kebuka (waktu ketutup, Status.Text kosong).
+    local wishText = newInstance('TextLabel', 'Status')
     wishText.Parent = letter
-    wishText.Text = opts.wishStart or "You have 1 wish! Finish Santa's questline to earn another"
+    wishText.Text = ''
+    MOCK.wishRaw = opts.wishStart or "You have <b>1</b> wish! Finish Santa's questline to earn another"
 
     -- hud/safezone/SelectEnchant/Inner/confirm -----------------------------
     local hud = newInstance('ScreenGui', 'hud')
@@ -385,6 +388,7 @@ function MOCK.build(opts)
     connect(sideBtn, function()
         SIM.opened = SIM.opened + 1
         letter.Visible = true
+        wishText.Text = MOCK.wishRaw
     end, opts.openSignal)
 
     MOCK.onTextChanged = function(inst, v)
@@ -444,7 +448,9 @@ function MOCK.build(opts)
         pcFrame.Visible = false
         local mode = opts.afterClaim or 'zero'
         if mode == 'zero' then
-            wishText.Text = "You have 0 wishes! Finish Santa's questline to earn another"
+            -- Teks asli live setelah wish terpakai:
+            MOCK.wishRaw = "Finish Santa's questline in the Winter Village to get a Wish Ticket and wish again"
+            wishText.Text = MOCK.wishRaw
         elseif mode == 'gui_gone' then
             santa:Destroy()
         end

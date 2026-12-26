@@ -3,9 +3,9 @@
 Pengganti script Santa's Letter teman lu (yang auto-clicker). Sekarang berupa **menu di dalam game**
 dengan toggle, plus **deteksi wish** sebelum & sesudah jalan.
 
-Semua tombol game diklik lewat **signal GUI-nya sendiri** (`getconnections` → `firesignal`), bukan
-`VirtualInputManager` / klik koordinat layar — jadi nggak peduli floating window Delta kebuka di
-atas game atau nggak.
+Semua tombol game diklik lewat **handler signal GUI-nya sendiri** (`getconnections` → panggil
+function-nya), bukan `VirtualInputManager` / klik koordinat layar — jadi nggak peduli floating
+window Delta kebuka di atas game atau nggak.
 
 ## Pakai cepat (loadstring)
 
@@ -41,15 +41,23 @@ Setelah di-execute, muncul menu kecil di kiri atas:
 
 ## Deteksi wish (sebelum & sesudah)
 
-Sumber: teks di GUI `SantaLetter` — contoh live: `You have 1 wish! Finish Santa's questline to earn another`.
+Sumber: `SantaLetter/Letter/Status` (TextLabel, rich text) — cuma terisi **saat letter kebuka**:
+
+| State | Teks live (26 Des 2026) |
+|---|---|
+| ada wish | `You have <b>1</b> wish! Finish Santa's questline to earn another` |
+| habis / sudah diklaim | `Finish Santa's questline in the Winter Village to get a Wish Ticket and wish again` |
+
+Script otomatis buka Santa Letter sebentar (lewat tombol `Side/SantasLetter`, cuma buka UI) kalau
+teksnya belum ada, lalu baca `Status`-nya (tag `<b>` dibuang dulu).
 
 | Kondisi | Yang dilakuin |
 |---|---|
 | **Sebelum run** — kebaca ≥1 wish (`tersedia (N)`) | toggle jalan |
-| **Sebelum run** — kebaca 0 (`sudah diklaim (0)`) | ditolak, nggak ada tombol game yang ditekan |
+| **Sebelum run** — kebaca 0 / teks "Wish Ticket" (`sudah diklaim (0)`) | ditolak, nggak ada tombol game yang ditekan |
 | **Sebelum run** — `SantaLetter` nggak ada | ditolak (`masuk game dulu`) |
 | **Sebelum run** — teks nggak kebaca (`tidak kebaca — "..."`) | tetap jalan, di-log hati-hati |
-| **Sesudah run** — jumlah wish jadi 0 | `sudah diklaim ✓ (1 → 0)` |
+| **Sesudah run** — jumlah wish jadi 0 / teks Wish Ticket | `sudah diklaim ✓ (1 → 0)` |
 | **Sesudah run** — jumlah wish turun (mis. 2 → 1) | `sudah diklaim ✓` |
 | **Sesudah run** — GUI `SantaLetter` ilang | `sudah diklaim ✓ (GUI SantaLetter hilang)` |
 | **Sesudah run** — muncul teks `wish ... sent` | `sudah diklaim ✓ (teks wish terkirim)` |
@@ -71,7 +79,7 @@ Status juga bisa dibaca dari kode: `getgenv().SantaAuto` (`status`, `wish`, `bef
 |---|---|
 | `santa_letter.lua` | script v3: menu + toggle + deteksi wish (paste → EXECUTE / loadstring) |
 | `loader.lua` | one-liner `loadstring` |
-| `test/` | mock datamodel + 13 scenario (`luau.exe`) |
+| `test/` | mock datamodel + 15 scenario (`luau.exe`) |
 | `test/last_run.txt` | log run terakhir (di-ignore git) |
 
 ## Config (opsional, sebelum loadstring)
@@ -88,14 +96,17 @@ getgenv().SantaLetterConfig = {
 
 `autoRun = false` (default): script cuma bikin menu, nunggu toggle diklik.
 
-## Alur (sama kayak v2)
+## Alur
 
 1. buka `SantaLetter` (tombol `Side/SantasLetter`), tunggu `Letter/Main` kebaca visible
 2. isi `Letter/Rod/Input`: `CaptureFocus` → `Text = rod` → `ReleaseFocus(true)` → tekan `Suggestion`
 3. `Main` → tunggu `hud/safezone/SelectEnchant/Inner/confirm` → tekan confirm (enchant default,
    tanpa scroll/cari) → tunggu text slot berubah. Sama untuk `Secondary`. (yang udah terisi di-skip)
-4. `Sign` → `PromptConfirmation/Frame` → cek teks konfirmasi **harus menyebut rod yang benar** →
-   tekan `Wish Anyways` (kalau ada) → tunggu 3.2s → cek lagi → tekan `Send Letter`
+4. `Sign` → `PromptConfirmation/Frame`:
+   - pertama prompt "Heads up!" (kalau rod di atas level): body harus menyebut rod yang benar →
+     tekan `Wish Anyways`
+   - lanjut prompt "Santa's Letter": `Wish for Halibut Harpoon with <Main> and <Secondary>?` →
+     cek lagi rod-nya → tunggu 3.2s → tekan `Send Letter`
 5. verifikasi wish (lihat tabel di atas)
 
 ## Bedanya sama script lama
@@ -103,9 +114,13 @@ getgenv().SantaLetterConfig = {
 - `press()` lama: `firesignal(MouseButton1Click)` → kalau gagal fallback `VirtualInputManager`
   (klik mouse sintetis di `AbsolutePosition`). Itu yang bikin harus minimize Delta.
 - Versi ini: `getconnections` cek signal mana yang punya handler (urutan `MouseButton1Click`,
-  `Activated`, `MouseButton1Up`, `MouseButton1Down`), `firesignal` signal itu, lalu **verifikasi**
-  hasilnya; kalau belum berubah baru coba signal berikutnya. Nggak ada fallback klik layar.
-- Kalau `firesignal` nggak ada: fallback panggil `conn.Fire()` / `conn.Function()` dari `getconnections`.
+  `Activated`, `MouseButton1Up`, `MouseButton1Down`); tiap handler dicoba lewat
+  `conn.Function()` → `conn:Fire()` → `firesignal()`, dijalankan di `task.spawn` (handler game
+  bisa yield, mis. SIGN nunggu pilihan prompt), lalu **hasilnya diverifikasi**; kalau belum berubah
+  baru coba cara/signal berikutnya. Nggak ada fallback klik layar.
+  - Temuan live: `firesignal(Activated)` bisa "sukses" tanpa handler jalan (tombol opsi prompt), dan
+    panggilan `conn.Function()` langsung bisa nge-block kalau handler-nya yield — makanya urutannya
+    begini.
 - Guard rod: sebelum `Send Letter` ditekan, teks `PromptConfirmation` harus mengandung
   `Halibut Harpoon` (cuma 1 wish — kalau teksnya nggak cocok, script berhenti sebelum kirim).
 
@@ -117,25 +132,28 @@ powershell -ExecutionPolicy Bypass -File .\run.ps1
 ```
 
 - Alur (autoRun): `default`, `activated` (handler cuma di `Activated`), `nofiresignal` (fallback
-  `getconnections`), `dryrun`, `prefilled` (slot Main udah keisi), `wrongrod` (harus berhenti sebelum
-  Send Letter), `nowish` (nggak ada tombol Wish Anyways).
+  `getconnections`), `liarfire` (`firesignal` "sukses" tapi handler nggak jalan → tetap harus jalan
+  lewat `conn.Function`), `dryrun`, `prefilled` (slot Main udah keisi), `wrongrod` (harus berhenti
+  sebelum Send Letter), `nowish` (nggak ada tombol Wish Anyways).
 - Menu/toggle: `menu_default` (toggle → done → `sudah diklaim ✓` → toggle ke-2 ditolak),
-  `menu_preclaimed` (wish 0 dari awal → ditolak tanpa nyentuh apa-apa), `menu_unconfirmed` (teks wish
-  nggak berubah → `belum terverifikasi` + toggle berikutnya ditahan), `menu_gui_gone` (GUI SantaLetter
-  ilang → dianggap terklaim), `menu_dryrun` (checkbox dry run → berhenti sebelum SIGN → lalu real run),
+  `menu_preclaimed` (wish 0 dari awal → ditolak tanpa nyentuh apa-apa), `menu_afterclaim` (teks asli
+  pasca-klaim "Wish Ticket" → `sudah diklaim` + ditolak), `menu_unconfirmed` (teks wish nggak berubah
+  → `belum terverifikasi` + toggle berikutnya ditahan), `menu_gui_gone` (GUI SantaLetter ilang →
+  dianggap terklaim), `menu_dryrun` (checkbox dry run → berhenti sebelum SIGN → lalu real run),
   `menu_unknown` (teks wish nggak kebaca → tetap jalan → terverifikasi setelah kirim).
+- Mock meniru live: teks wish ada di `Letter/Status`, pakai rich text `<b>1</b>`, dan kosong sampai
+  letter dibuka.
 - `run.ps1` juga nolak kalau script masih nyentuh `VirtualInputManager` / `SendMouseButton` /
   `AbsolutePosition`.
 
-## Status / batasan
+## Status / catatan live (26 Des 2026)
 
-- **Mock test: lulus semua** (13 scenario, 0 fail). Logika alur + guard + menu + deteksi wish udah
-  keuji di luau CLI.
-- **Belum dites live di Delta**: Delta belum keinstall di MuMu ini (root juga mati). UI asli
-  (nama GUI, teks `You have 1 wish!`) udah diverifikasi live lewat ADB (lihat `../fisch-recon/NOTES.md`).
-- **Teks wish SETELAH klaim belum pernah diliat live** (1 wish, belum berani dipakai). Script nebak
-  dari pola umum (`You have 0 wishes!`, GUI ilang, dll); kalau teks aslinya beda, menu bakal nunjukin
-  `Wish: tidak kebaca — "<teks asli>"` atau `belum terverifikasi` — kirim teksnya biar pattern di
-  `parseWishCount` / `verifyClaim` dikoreksi.
+- **Mock test: lulus semua** (15 scenario, 0 fail).
+- **Live di Delta/MuMu**: 1 wish dipakai buat tes penuh — buka letter → isi rod → enchant → SIGN →
+  Wish Anyways → Send Letter → **wish benar-benar terkirim** (letter reset, `Status` berubah jadi
+  teks "Wish Ticket"). Setelah itu reload script → menu baca `Wish: sudah diklaim (0)` dan toggle
+  ditolak (`Wish sudah diklaim — tidak dijalankan`).
+- Waktu tes pertama, teks pasca-klaim itu belum ketangkep parser → muncul `belum terverifikasi`;
+  polanya udah ditambahin (`wish ticket` / `wish again` → 0) dan kebaca beneran pas reload.
 - Kalau ada tombol yang ternyata nggak expose signal sama sekali, script bakal bilang
   `Klik gagal: <label> (dicoba: ...)` — itu titik yang perlu dicek manual.
