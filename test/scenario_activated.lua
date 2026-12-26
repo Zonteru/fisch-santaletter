@@ -2,6 +2,7 @@
 -- Press harus nemu lewat getconnections -> Activated.
 local A = 'Activated'
 SCENARIO = {
+    config = { autoRun = true },
     openSignal = A,
     suggestionSignal = A,
     slotSignal = A,

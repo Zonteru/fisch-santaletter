@@ -1,29 +1,39 @@
 --[[
-  SantaLetterAuto v2 — isi Santa's Letter (Fisch) TANPA auto-clicker
+  SantaLetterAuto v3 — menu + toggle + deteksi wish (Fisch — Santa's Letter)
 
-  Bedanya dengan script lama:
-    * TIDAK pakai VirtualInputManager / klik layar sama sekali.
-      Tombol diklik lewat signal-nya sendiri:
-        getconnections() -> cek signal mana yang punya handler
-        -> firesignal() (atau panggil conn.Function kalau firesignal nggak ada)
-      Urutan cek: MouseButton1Click, Activated, MouseButton1Up, MouseButton1Down.
-      Setelah tiap signal, hasilnya diverifikasi; kalau belum berubah baru coba
-      signal berikutnya. Jadi aman walau floating window Delta kebuka di atas game.
-    * TextBox diisi langsung (CaptureFocus -> Text -> ReleaseFocus), bukan ketik layar.
-    * Ada guard: teks konfirmasi harus menyebut rod yang benar sebelum "Send Letter"
-      ditekan (cuma ada 1 wish, jangan sampai kepakai kalau rod salah).
+  Fitur:
+    * Menu GUI di dalam game (ScreenGui "SantaAutoMenu"):
+        - "Wish: ..."   status wish saat ini (tersedia / sudah diklaim / tidak kebaca)
+        - "Status: ..." langkah yang sedang jalan
+        - Toggle ON/OFF — ON = jalankan alur Santa's Letter, selesai -> balik OFF.
+          Bisa di-toggle lagi kapan aja tanpa loadstring ulang.
+        - checkbox "Dry run" — berhenti sebelum SIGN (buat ngetes)
+        - tombol "Cek ulang wish" — baca ulang status wish dari GUI
+        - tombol "–" di title bar buat lipat menu
+    * Deteksi SEBELUM jalan (pas toggle ditekan):
+        baca teks wish di GUI SantaLetter (contoh: "You have 1 wish!")
+          - ada wish (>=1)      -> jalan
+          - 0 / sudah diklaim   -> ditolak, nggak ada tombol game yang ditekan
+          - nggak kebaca        -> tetap jalan (di-log hati-hati)
+          - SantaLetter nggak ada -> ditolak
+    * Deteksi SESUDAH jalan (setelah Send Letter ditekan, poll sampai claimTimeout):
+        - jumlah wish turun jadi 0        -> "sudah diklaim"
+        - jumlah wish turun (2 -> 1)      -> "sudah diklaim"
+        - GUI SantaLetter ilang           -> "sudah diklaim" (GUI hilang)
+        - muncul teks "wish ... sent"     -> "sudah diklaim"
+        - nggak ada perubahan             -> "belum terverifikasi — cek manual"
+      Kalau belum terverifikasi, toggle berikutnya ditahan biar nggak dobel pakai wish
+      (sampai cek manual / reload script).
+
+  Tombol game tetap diklik lewat signal GUI-nya sendiri (getconnections -> firesignal),
+  TANPA VirtualInputManager / klik layar.
 
   Cara pakai (Delta / executor Luau):
-    paste seluruh file ini ke editor Delta -> EXECUTE.
-    Atur dulu kalau perlu (sebelum paste):
-      getgenv().SantaLetterConfig = { rod = "Halibut Harpoon", dryRun = false }
-    dryRun = true  -> semua langkah jalan sampai sebelum SIGN (buat ngetes).
-
-  Alur:
-    1. buka Santa's Letter
-    2. isi rod + ambil suggestion
-    3. slot Main & Secondary -> SelectEnchant -> confirm (enchant default)
-    4. SIGN -> "Wish Anyways" (kalau ada) -> "Send Letter"
+    loadstring(game:HttpGet("https://raw.githubusercontent.com/Zonteru/fisch-santaletter/main/santa_letter.lua"))()
+    lalu klik toggle di menu.
+    Opsi: getgenv().SantaLetterConfig = { dryRun = true, autoRun = true, ... }
+      autoRun = true  -> langsung jalan sekali saat script di-load (perilaku v2)
+      autoRun = false -> default: tunggu toggle di menu
 ]]
 
 local env = (getgenv and getgenv()) or _G
@@ -31,7 +41,8 @@ local env = (getgenv and getgenv()) or _G
 local CONFIG = {
     rod = 'Halibut Harpoon',
     slots = { 'Main', 'Secondary' },
-    dryRun = false,        -- true = berhenti SEBELUM tekan SIGN
+    dryRun = false,        -- default checkbox "Dry run"
+    autoRun = false,       -- true = langsung jalan sekali saat load
     verbose = true,
     enchantTimeout = 6,    -- tunggu SelectEnchant kebuka
     confirmTimeout = 8,    -- tunggu PromptConfirmation muncul setelah SIGN
@@ -40,6 +51,9 @@ local CONFIG = {
     wishDelay = 1.5,       -- jeda sebelum "Wish Anyways" ditekan
     signalWait = 0.85,     -- tunggu efek tiap signal sebelum coba signal lain
     pollStep = 0.05,
+    probeWait = 2.0,       -- nunggu SantaLetter muncul sebelum baca wish
+    claimTimeout = 12,     -- batas nunggu bukti wish terklaim setelah Send Letter
+    claimPoll = 0.25,
 }
 
 do
@@ -70,11 +84,19 @@ assert(lp, '[SantaAuto] LocalPlayer belum ada — masuk game dulu')
 local pg = lp:WaitForChild('PlayerGui', 10)
 assert(pg, '[SantaAuto] PlayerGui tidak ketemu')
 
--- bersihin sisa GUI script lama (kalau ada)
-for _, n in ipairs({ 'SantaAutoStatus', 'SantaLogRingkas', 'SantaRecorder', 'SantaLog4' }) do
-    local x = pg:FindFirstChild(n)
-    if x then pcall(function() x:Destroy() end) end
-end
+local STATE = {
+    status = 'idle',       -- idle | running | done | dry-run | blocked | error
+    message = 'Siap',
+    wish = nil,            -- hasil baca wish terakhir
+    before = nil,          -- hasil baca wish sebelum run
+    claim = nil,           -- 'claimed' | 'unconfirmed' | nil
+    evidence = nil,        -- 'wish_0' | 'wish_turun' | 'gui_hilang' | 'teks_terkirim' | nil
+    used = false,          -- run ini udah pernah menekan Send Letter
+    running = false,
+    result = nil,          -- hasil run terakhir
+}
+env.SantaAuto = STATE
+env.SantaAutoLastResult = nil
 
 -- ---------------------------------------------------------------- helpers
 
@@ -104,13 +126,16 @@ local function shown(x)
     return true
 end
 
-local function txt(x)
+local function rawText(x)
     if not x then return '' end
-    if not (isA(x, 'TextLabel') or isA(x, 'TextButton') or isA(x, 'TextBox')) then
-        return ''
-    end
-    local t = x.Text
-    if type(t) ~= 'string' then return '' end
+    local ok, t = pcall(function() return x.Text end)
+    if ok and type(t) == 'string' then return t end
+    return ''
+end
+
+local function txt(x)
+    local t = rawText(x)
+    if t == '' then return '' end
     t = t:gsub('<.->', '')
     t = t:gsub('%s+', ' ')
     t = t:gsub('^%[', '')
@@ -187,7 +212,7 @@ local function fire(inst, sigName)
                 end
             end)
             if ok and fired then
-                -- continue: bisa saja >1 connection, semua dipanggil seperti klik asli
+                -- lanjut: bisa >1 connection, semuanya dipanggil seperti klik asli
             end
         end
         return fired
@@ -359,22 +384,470 @@ local function fillRod(letter)
     log('Rod terisi: ' .. CONFIG.rod)
 end
 
-local function main()
+-- ---------------------------------------------------------------- wish detection
+
+--- Baca jumlah wish dari sebuah teks. Return number atau nil kalau nggak ngerti.
+--  "You have 1 wish!" -> 1 ; "You have 0 wishes!" -> 0 ; "No wishes left" -> 0
+local function parseWishCount(s)
+    if type(s) ~= 'string' or s == '' then return nil end
+    local low = s:lower()
+    local n = low:match('have%s+(%d+)%s+wish')
+    if not n then n = low:match('(%d+)%s+wishes?%s+left') end
+    if not n then n = low:match('(%d+)%s+wishes?%s+remaining') end
+    if not n then n = low:match('(%d+)%s+wishes?') end
+    if not n then n = low:match('wishes?%s*[:=]%s*(%d+)') end
+    if n then return tonumber(n) end
+    if low:find('no wishes', 1, true) or low:find('no wish left', 1, true)
+        or low:find('out of wishes', 1, true) or low:find('wish used', 1, true)
+        or low:find('wish already', 1, true) or low:find('already sent', 1, true) then
+        return 0
+    end
+    return nil
+end
+
+--- Baca status wish dari GUI SantaLetter. Hasil: { state, count, text, gui, node }
+--  state: 'available' | 'claimed' | 'unknown' | 'unavailable'
+local function readWish()
+    local gui = get('SantaLetter')
+    if not gui then
+        return { state = 'unavailable', count = nil, text = '', gui = nil }
+    end
+    local best = nil
+    for _, o in ipairs(gui:GetDescendants()) do
+        if isA(o, 'TextLabel') or isA(o, 'TextButton') or isA(o, 'TextBox') then
+            local t = rawText(o)
+            if t ~= '' and t:lower():find('wish', 1, true) then
+                local n = parseWishCount(t)
+                if n ~= nil then
+                    return {
+                        state = (n > 0) and 'available' or 'claimed',
+                        count = n,
+                        text = t,
+                        gui = gui,
+                        node = o,
+                    }
+                end
+                if not best then best = t end
+            end
+        end
+    end
+    return { state = 'unknown', count = nil, text = best or '', gui = gui }
+end
+
+--- Baca wish; kalau GUI SantaLetter belum muncul, tunggu sampai waitFor detik.
+local function probeWish(waitFor)
+    local deadline = os.clock() + (waitFor or 0)
+    local w = readWish()
+    while w.state == 'unavailable' and os.clock() < deadline do
+        active()
+        task.wait(CONFIG.pollStep)
+        w = readWish()
+    end
+    return w
+end
+
+local function describeWish(w)
+    if not w then return '?' end
+    if w.state == 'available' then return 'tersedia (' .. tostring(w.count) .. ')' end
+    if w.state == 'claimed' then return 'sudah diklaim (0)' end
+    if w.state == 'unavailable' then return 'SantaLetter tidak ada' end
+    local extra = (w.text ~= '') and (' — "' .. tostring(w.text):sub(1, 60) .. '"') or ''
+    return 'tidak kebaca' .. extra
+end
+
+--- Tunggu sampai ada bukti wish beneran terklaim setelah Send Letter.
+--  Return: claim ('claimed' | 'unconfirmed'), afterWish, evidence
+local function verifyClaim(before)
+    local deadline = os.clock() + CONFIG.claimTimeout
+    local beforeCount = before and before.count
+    local last = readWish()
+
+    while true do
+        active()
+        local w = readWish()
+        last = w
+
+        if w.state == 'claimed' then
+            return 'claimed', w, 'wish_0'
+        end
+        if beforeCount and w.state == 'available' and w.count and w.count < beforeCount then
+            return 'claimed', w, 'wish_turun'
+        end
+        if before and before.guiExisted and not w.gui then
+            return 'claimed', w, 'gui_hilang'
+        end
+        if w.state == 'unknown' and type(w.text) == 'string' then
+            local low = w.text:lower()
+            if low:find('sent', 1, true) and low:find('wish', 1, true) then
+                return 'claimed', w, 'teks_terkirim'
+            end
+        end
+
+        if os.clock() >= deadline then
+            return 'unconfirmed', last, nil
+        end
+        task.wait(CONFIG.claimPoll)
+    end
+end
+
+-- ---------------------------------------------------------------- menu GUI
+
+local COLORS = {
+    bg = Color3.fromRGB(20, 24, 32),
+    bg2 = Color3.fromRGB(38, 45, 58),
+    text = Color3.fromRGB(235, 240, 248),
+    dim = Color3.fromRGB(150, 160, 175),
+    green = Color3.fromRGB(61, 220, 132),
+    gray = Color3.fromRGB(70, 78, 92),
+    red = Color3.fromRGB(255, 105, 105),
+    amber = Color3.fromRGB(255, 190, 80),
+}
+
+local PANEL_W, PANEL_H, TITLE_H = 276, 184, 30
+
+local function mk(cls, props, parent)
+    local o = Instance.new(cls)
+    if props then
+        for k, v in pairs(props) do
+            o[k] = v
+        end
+    end
+    if parent ~= nil then o.Parent = parent end
+    return o
+end
+
+local function tryMk(cls, props, parent)
+    local ok, o = pcall(mk, cls, props, parent)
+    if ok then return o end
+    return nil
+end
+
+local function findGuiRoot()
+    local ok, hui = pcall(function()
+        if type(gethui) == 'function' then return gethui() end
+        return nil
+    end)
+    if ok and hui then return hui end
+    local ok2, cg = pcall(function() return game:GetService('CoreGui') end)
+    if ok2 and cg then return cg end
+    return pg
+end
+
+local function destroyOldGui()
+    local roots = { pg }
+    local ok, hui = pcall(function()
+        if type(gethui) == 'function' then return gethui() end
+        return nil
+    end)
+    if ok and hui and hui ~= pg then roots[#roots + 1] = hui end
+    local ok2, cg = pcall(function() return game:GetService('CoreGui') end)
+    if ok2 and cg and cg ~= pg and cg ~= hui then roots[#roots + 1] = cg end
+
+    for _, root in ipairs(roots) do
+        local ok3, old = pcall(function() return root:FindFirstChild('SantaAutoMenu') end)
+        if ok3 and old then pcall(function() old:Destroy() end) end
+    end
+    for _, n in ipairs({ 'SantaAutoStatus', 'SantaLogRingkas', 'SantaRecorder', 'SantaLog4' }) do
+        local x = pg:FindFirstChild(n)
+        if x then pcall(function() x:Destroy() end) end
+    end
+end
+
+local function installMenu()
+    local sg = mk('ScreenGui', {
+        Name = 'SantaAutoMenu',
+        ResetOnSpawn = false,
+        DisplayOrder = 99999,
+        IgnoreGuiInset = true,
+        Enabled = true,
+    }, findGuiRoot())
+
+    local panel = mk('Frame', {
+        Name = 'Panel',
+        Position = UDim2.fromOffset(14, 90),
+        Size = UDim2.fromOffset(PANEL_W, PANEL_H),
+        BackgroundColor3 = COLORS.bg,
+        BackgroundTransparency = 0.06,
+        BorderSizePixel = 0,
+    }, sg)
+    tryMk('UICorner', { CornerRadius = UDim.new(0, 10) }, panel)
+    tryMk('UIStroke', { Color = COLORS.gray, Transparency = 0.55, Thickness = 1 }, panel)
+
+    local titleBar = mk('Frame', {
+        Name = 'TitleBar',
+        Position = UDim2.fromOffset(0, 0),
+        Size = UDim2.new(1, 0, 0, TITLE_H),
+        BackgroundTransparency = 1,
+    }, panel)
+
+    mk('TextLabel', {
+        Name = 'Title',
+        Position = UDim2.fromOffset(12, 0),
+        Size = UDim2.new(1, -52, 1, 0),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.GothamBold,
+        TextSize = 14,
+        TextColor3 = COLORS.text,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Text = 'SantaLetterAuto',
+    }, titleBar)
+
+    local min = mk('TextButton', {
+        Name = 'Min',
+        Position = UDim2.new(1, -32, 0, 3),
+        Size = UDim2.fromOffset(26, 24),
+        BackgroundColor3 = COLORS.bg2,
+        BorderSizePixel = 0,
+        AutoButtonColor = true,
+        Font = Enum.Font.GothamBold,
+        TextSize = 15,
+        TextColor3 = COLORS.text,
+        Text = '–',
+    }, titleBar)
+    tryMk('UICorner', { CornerRadius = UDim.new(0, 6) }, min)
+
+    local body = mk('Frame', {
+        Name = 'Body',
+        Position = UDim2.fromOffset(0, TITLE_H),
+        Size = UDim2.new(1, 0, 1, -TITLE_H),
+        BackgroundTransparency = 1,
+    }, panel)
+
+    local wishLabel = mk('TextLabel', {
+        Name = 'WishLabel',
+        Position = UDim2.fromOffset(12, 2),
+        Size = UDim2.new(1, -24, 0, 20),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.GothamBold,
+        TextSize = 13,
+        TextColor3 = COLORS.text,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        Text = 'Wish: ...',
+    }, body)
+
+    local statusLabel = mk('TextLabel', {
+        Name = 'StatusLabel',
+        Position = UDim2.fromOffset(12, 24),
+        Size = UDim2.new(1, -24, 0, 18),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.Gotham,
+        TextSize = 12,
+        TextColor3 = COLORS.dim,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        TextTruncate = Enum.TextTruncate.AtEnd,
+        Text = 'Status: idle',
+    }, body)
+
+    local toggle = mk('TextButton', {
+        Name = 'Toggle',
+        Position = UDim2.fromOffset(12, 50),
+        Size = UDim2.fromOffset(48, 24),
+        BackgroundColor3 = COLORS.gray,
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+        Text = '',
+    }, body)
+    tryMk('UICorner', { CornerRadius = UDim.new(0, 12) }, toggle)
+
+    local knob = mk('Frame', {
+        Name = 'Knob',
+        Position = UDim2.fromOffset(3, 3),
+        Size = UDim2.fromOffset(18, 18),
+        BackgroundColor3 = COLORS.text,
+        BorderSizePixel = 0,
+    }, toggle)
+    tryMk('UICorner', { CornerRadius = UDim.new(0, 9) }, knob)
+
+    local toggleState = mk('TextLabel', {
+        Name = 'ToggleState',
+        Position = UDim2.fromOffset(70, 50),
+        Size = UDim2.new(1, -82, 0, 24),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.Gotham,
+        TextSize = 12,
+        TextColor3 = COLORS.dim,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Text = 'OFF — klik buat jalan',
+    }, body)
+
+    local dryBox = mk('TextButton', {
+        Name = 'DryRunBox',
+        Position = UDim2.fromOffset(12, 84),
+        Size = UDim2.fromOffset(18, 18),
+        BackgroundColor3 = COLORS.bg2,
+        BorderSizePixel = 0,
+        AutoButtonColor = false,
+        Font = Enum.Font.GothamBold,
+        TextSize = 14,
+        TextColor3 = COLORS.bg,
+        Text = '',
+    }, body)
+    tryMk('UICorner', { CornerRadius = UDim.new(0, 4) }, dryBox)
+    tryMk('UIStroke', { Color = COLORS.gray, Transparency = 0.3, Thickness = 1 }, dryBox)
+
+    mk('TextLabel', {
+        Name = 'DryRunLabel',
+        Position = UDim2.fromOffset(36, 84),
+        Size = UDim2.new(1, -48, 0, 18),
+        BackgroundTransparency = 1,
+        Font = Enum.Font.Gotham,
+        TextSize = 12,
+        TextColor3 = COLORS.text,
+        TextXAlignment = Enum.TextXAlignment.Left,
+        Text = 'Dry run (berhenti sebelum SIGN)',
+    }, body)
+
+    local refresh = mk('TextButton', {
+        Name = 'Refresh',
+        Position = UDim2.fromOffset(12, 112),
+        Size = UDim2.fromOffset(130, 24),
+        BackgroundColor3 = COLORS.bg2,
+        BorderSizePixel = 0,
+        AutoButtonColor = true,
+        Font = Enum.Font.Gotham,
+        TextSize = 12,
+        TextColor3 = COLORS.text,
+        Text = 'Cek ulang wish',
+    }, body)
+    tryMk('UICorner', { CornerRadius = UDim.new(0, 6) }, refresh)
+
+    return {
+        sg = sg, panel = panel, body = body, min = min,
+        wishLabel = wishLabel, statusLabel = statusLabel,
+        toggle = toggle, knob = knob, toggleState = toggleState,
+        dryBox = dryBox, refresh = refresh,
+    }
+end
+
+destroyOldGui()
+local ui = installMenu()
+
+local dryRunState = CONFIG.dryRun and true or false
+
+local function paintRunning(on)
+    if on then
+        ui.toggle.BackgroundColor3 = COLORS.green
+        ui.knob.Position = UDim2.fromOffset(27, 3)
+        ui.toggleState.Text = 'ON — jalan...'
+        ui.toggleState.TextColor3 = COLORS.green
+    else
+        ui.toggle.BackgroundColor3 = COLORS.gray
+        ui.knob.Position = UDim2.fromOffset(3, 3)
+        ui.toggleState.Text = 'OFF — klik buat jalan'
+        ui.toggleState.TextColor3 = COLORS.dim
+    end
+end
+
+local function paintDry()
+    if dryRunState then
+        ui.dryBox.Text = '✓'
+        ui.dryBox.BackgroundColor3 = COLORS.green
+    else
+        ui.dryBox.Text = ''
+        ui.dryBox.BackgroundColor3 = COLORS.bg2
+    end
+end
+
+local function setStatus(text, color)
+    STATE.message = tostring(text)
+    ui.statusLabel.Text = 'Status: ' .. STATE.message
+    ui.statusLabel.TextColor3 = color or COLORS.dim
+end
+
+local function paintWish(w)
+    if not w then
+        ui.wishLabel.Text = 'Wish: ...'
+        ui.wishLabel.TextColor3 = COLORS.dim
+        return
+    end
+    if w.state == 'available' then
+        ui.wishLabel.Text = 'Wish: tersedia (' .. tostring(w.count) .. ')'
+        ui.wishLabel.TextColor3 = COLORS.green
+    elseif w.state == 'claimed' then
+        ui.wishLabel.Text = 'Wish: sudah diklaim (0)'
+        ui.wishLabel.TextColor3 = COLORS.amber
+    elseif w.state == 'unavailable' then
+        ui.wishLabel.Text = 'Wish: SantaLetter tidak ada'
+        ui.wishLabel.TextColor3 = COLORS.dim
+    else
+        local extra = (type(w.text) == 'string' and w.text ~= '') and (' — ' .. w.text:sub(1, 36)) or ''
+        ui.wishLabel.Text = 'Wish: tidak kebaca' .. extra
+        ui.wishLabel.TextColor3 = COLORS.amber
+    end
+end
+
+local function claimDetail(before, after, evidence)
+    if evidence == 'wish_0' then
+        if before and before.count then
+            return ' (' .. tostring(before.count) .. ' → 0)'
+        end
+        return ' (sekarang 0)'
+    elseif evidence == 'wish_turun' then
+        return ' (' .. tostring(before and before.count) .. ' → ' .. tostring(after and after.count) .. ')'
+    elseif evidence == 'gui_hilang' then
+        return ' (GUI SantaLetter hilang)'
+    elseif evidence == 'teks_terkirim' then
+        return ' (teks wish terkirim)'
+    end
+    return ''
+end
+
+local function paintClaim(before, after, evidence)
+    if evidence then
+        ui.wishLabel.Text = 'Wish: sudah diklaim ✓' .. claimDetail(before, after, evidence)
+        ui.wishLabel.TextColor3 = COLORS.green
+    else
+        ui.wishLabel.Text = 'Wish: belum terverifikasi — cek manual'
+        ui.wishLabel.TextColor3 = COLORS.red
+    end
+end
+
+-- ---------------------------------------------------------------- runner
+
+local function refreshWishUI(waitFor)
+    local w = probeWish(waitFor or 0)
+    STATE.wish = w
+    if STATE.used and STATE.claim == 'claimed' and w.state ~= 'claimed' then
+        paintClaim(STATE.before, w, STATE.evidence)
+        return w
+    end
+    if w.state == 'claimed' and STATE.used then
+        STATE.claim = 'claimed'
+        STATE.evidence = STATE.evidence or 'wish_0'
+        paintClaim(STATE.before, w, STATE.evidence)
+        return w
+    end
+    paintWish(w)
+    return w
+end
+
+local function runFlow(ctx)
+    ctx = ctx or {}
+    local function step(t)
+        if ctx.onStep then pcall(ctx.onStep, t) end
+    end
+
+    step('Buka Santa Letter')
     local letter = openLetter()
+    step('Isi rod ' .. CONFIG.rod)
     fillRod(letter)
     for _, slot in ipairs(CONFIG.slots) do
+        step('Enchant ' .. slot .. ' (default)')
         chooseDefault(slot)
     end
 
-    if CONFIG.dryRun then
+    if ctx.dryRun then
         log('DRY RUN: semua siap, SIGN tidak ditekan')
         return 'dry-run'
     end
 
+    step('Tekan SIGN')
     local sign = assert(get('SantaLetter/Letter/Sign'), '[SantaAuto] Tombol SIGN hilang')
     log('Tekan SIGN')
     press(sign, function() return promptShown() end, 'SIGN')
 
+    step('Cek konfirmasi')
     local first = waitUntil(function()
         return option('Wish Anyways') or option('Send Letter')
     end, CONFIG.confirmTimeout)
@@ -384,12 +857,14 @@ local function main()
 
     local wish = option('Wish Anyways')
     if wish then
+        step('Wish Anyways')
         log('Menunggu Wish Anyways...')
         task.wait(CONFIG.wishDelay)
         active()
         press(wish, function() return option('Send Letter') ~= nil end, 'Wish Anyways')
     end
 
+    step('Tunggu Send Letter')
     log('Menunggu Send Letter...')
     local send = waitUntil(function() return option('Send Letter') end, CONFIG.wishTimeout)
     assert(send, '[SantaAuto] Send Letter tidak ditemukan')
@@ -399,17 +874,169 @@ local function main()
     checkRod()
 
     send = assert(option('Send Letter'), '[SantaAuto] Send Letter sudah hilang sebelum ditekan')
+    step('Kirim surat')
+    if ctx.onSent then pcall(ctx.onSent) end
     press(send, function() return not promptShown() end, 'Send Letter')
 
-    log('SELESAI — Send Letter sudah ditekan. Cek Equipment Bag.')
+    log('SELESAI — Send Letter sudah ditekan')
     return 'done'
 end
 
-local ok, result = pcall(main)
-if ok then
-    env.SantaAutoLastResult = result
-    log('OK (' .. tostring(result) .. ')')
-else
-    env.SantaAutoLastResult = 'error'
-    log('BERHENTI: ' .. tostring(result))
+local function runOnce(dry)
+    if not dry then
+        if STATE.used and STATE.claim == 'claimed' then
+            STATE.status = 'blocked'
+            setStatus('Wish sudah diklaim ✓ — tidak dijalankan lagi', COLORS.amber)
+            log('Ditolak: wish sudah diklaim dari run sebelumnya')
+            return 'blocked'
+        end
+        if STATE.used then
+            STATE.status = 'blocked'
+            setStatus('Ditahan: run terakhir sudah kirim, status wish belum pasti', COLORS.amber)
+            log('Ditolak: run sebelumnya sudah kirim tapi wish belum terverifikasi — cek manual')
+            return 'blocked'
+        end
+    end
+
+    setStatus('Cek wish...')
+    local before = probeWish(CONFIG.probeWait)
+    before.guiExisted = before.gui ~= nil
+    STATE.before = before
+    STATE.wish = before
+    paintWish(before)
+
+    if before.state == 'unavailable' then
+        STATE.status = 'blocked'
+        setStatus('SantaLetter tidak ada — masuk game dulu', COLORS.amber)
+        log('Ditolak: SantaLetter tidak ada')
+        return 'blocked'
+    end
+    if before.state == 'claimed' then
+        STATE.status = 'blocked'
+        setStatus('Wish sudah diklaim — tidak dijalankan', COLORS.amber)
+        log('Ditolak: wish sudah diklaim (' .. tostring(before.text) .. ')')
+        return 'blocked'
+    end
+    if before.state == 'unknown' then
+        log('Status wish tidak kebaca — lanjut dengan hati-hati')
+    end
+
+    local res = runFlow({
+        dryRun = dry,
+        onStep = function(t) setStatus(t) end,
+        onSent = function()
+            STATE.used = true
+            STATE.claim = nil
+            STATE.evidence = nil
+        end,
+    })
+
+    if res == 'dry-run' then
+        STATE.status = 'dry-run'
+        setStatus('Dry run selesai — SIGN tidak ditekan')
+        return res
+    end
+
+    STATE.used = true
+    STATE.claim = nil
+    STATE.evidence = nil
+    setStatus('Verifikasi wish...')
+    local claim, after, evidence = verifyClaim(before)
+    STATE.claim = claim
+    STATE.evidence = evidence
+    STATE.wish = after
+    STATE.status = 'done'
+    if claim == 'claimed' then
+        paintClaim(before, after, evidence)
+        setStatus('Selesai — wish terverifikasi SUDAH diklaim', COLORS.green)
+        log('Verifikasi: wish SUDAH diklaim (' .. tostring(evidence) .. ')')
+    else
+        paintClaim(before, after, nil)
+        setStatus('Selesai — wish BELUM terverifikasi, cek manual', COLORS.red)
+        log('Verifikasi: wish BELUM terverifikasi (timeout)')
+    end
+    return res
 end
+
+local function startRun(dry)
+    if STATE.running then return 'busy' end
+    STATE.running = true
+    STATE.status = 'running'
+    STATE.result = nil
+    paintRunning(true)
+    local ok, res = pcall(runOnce, dry)
+    STATE.running = false
+    paintRunning(false)
+    if ok then
+        STATE.result = res
+        env.SantaAutoLastResult = res
+        log('Hasil: ' .. tostring(res))
+        return res
+    end
+    STATE.status = 'error'
+    STATE.result = 'error'
+    env.SantaAutoLastResult = 'error'
+    log('BERHENTI: ' .. tostring(res))
+    if STATE.used and STATE.before and STATE.claim == nil then
+        local vok, claim, after, ev = pcall(verifyClaim, STATE.before)
+        if vok then
+            STATE.claim = claim
+            STATE.evidence = ev
+            STATE.wish = after
+            if claim == 'claimed' then
+                paintClaim(STATE.before, after, ev)
+            else
+                paintClaim(STATE.before, after, nil)
+            end
+        end
+    end
+    local msg = tostring(res):gsub('%[SantaAuto%]%s*', '')
+    setStatus('Error: ' .. msg, COLORS.red)
+    return 'error'
+end
+
+-- ---------------------------------------------------------------- wiring
+
+ui.toggle.MouseButton1Click:Connect(function()
+    if STATE.running then return end
+    startRun(dryRunState)
+end)
+
+ui.dryBox.MouseButton1Click:Connect(function()
+    if STATE.running then return end
+    dryRunState = not dryRunState
+    paintDry()
+end)
+
+ui.min.MouseButton1Click:Connect(function()
+    local open = not ui.body.Visible
+    ui.body.Visible = open
+    ui.panel.Size = UDim2.fromOffset(PANEL_W, open and PANEL_H or TITLE_H)
+    ui.min.Text = open and '–' or '+'
+end)
+
+ui.refresh.MouseButton1Click:Connect(function()
+    local ok, w = pcall(refreshWishUI, 0)
+    if ok then
+        log('Status wish: ' .. describeWish(w))
+    else
+        log('Cek ulang gagal: ' .. tostring(w))
+    end
+end)
+
+paintDry()
+paintRunning(false)
+
+task.spawn(function()
+    local ok, w = pcall(refreshWishUI, 5)
+    if ok then
+        log('Status wish awal: ' .. describeWish(w))
+    end
+end)
+
+if CONFIG.autoRun then
+    task.spawn(function()
+        startRun(dryRunState)
+    end)
+end
+

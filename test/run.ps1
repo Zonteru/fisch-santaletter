@@ -21,17 +21,19 @@ foreach ($bad in @('VirtualInputManager\s*:', 'SendMouseButton', 'mousemoveabs',
 }
 
 $scenarios = if ($Scenario -ne "") { @($Scenario) } else {
-    @('default', 'activated', 'nofiresignal', 'dryrun', 'prefilled', 'wrongrod', 'nowish')
+    @('default', 'activated', 'nofiresignal', 'dryrun', 'prefilled', 'wrongrod', 'nowish',
+      'menu_default', 'menu_preclaimed', 'menu_unconfirmed', 'menu_gui_gone', 'menu_dryrun', 'menu_unknown')
 }
 
 $bad = 0
 foreach ($sc in $scenarios) {
+    $driveName = if ($sc -like 'menu_*') { "drive_menu.lua" } else { "drive.lua" }
     $parts = @(
         (Join-Path $here "harness.lua"),
         (Join-Path $here ("scenario_{0}.lua" -f $sc)),
         (Join-Path $here "setup.lua"),
         $script,
-        (Join-Path $here "drive.lua")
+        (Join-Path $here $driveName)
     )
     $all = Join-Path $env:TEMP ("santa_letter_test_{0}.lua" -f $sc)
     $sb = New-Object System.Text.StringBuilder

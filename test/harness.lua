@@ -148,6 +148,45 @@ end
 
 MOCK.newInstance = newInstance
 
+-- ---------------------------------------------------------------- Roblox value types (minimal)
+
+UDim = { new = function(s, o) return { Scale = s or 0, Offset = o or 0 } end }
+
+UDim2 = {
+    new = function(xs, xo, ys, yo)
+        return {
+            X = { Scale = xs or 0, Offset = xo or 0 },
+            Y = { Scale = ys or 0, Offset = yo or 0 },
+        }
+    end,
+    fromOffset = function(x, y)
+        return { X = { Scale = 0, Offset = x or 0 }, Y = { Scale = 0, Offset = y or 0 } }
+    end,
+    fromScale = function(x, y)
+        return { X = { Scale = x or 0, Offset = 0 }, Y = { Scale = y or 0, Offset = 0 } }
+    end,
+}
+
+Vector2 = { new = function(x, y) return { X = x or 0, Y = y or 0 } end }
+
+Color3 = {
+    fromRGB = function(r, g, b) return { R = r or 0, G = g or 0, B = b or 0 } end,
+    new = function(r, g, b) return { R = r or 0, G = g or 0, B = b or 0 } end,
+}
+
+-- Enum apa aja -> string "Group.Item" (nggak ada validasi)
+Enum = setmetatable({}, {
+    __index = function(_, group)
+        return setmetatable({}, {
+            __index = function(_, item) return tostring(group) .. '.' .. tostring(item) end,
+        })
+    end,
+})
+
+Instance = {
+    new = function(cls) return newInstance(cls) end,
+}
+
 -- ---------------------------------------------------------------- executor API
 
 function firesignal(sig)
@@ -207,10 +246,16 @@ task = {
 local services = {}
 game = {
     GetService = function(_, n)
-        if not services[n] then services[n] = { Name = n } end
+        if not services[n] then
+            services[n] = newInstance('Folder', n)
+        end
         return services[n]
     end,
 }
+
+function gethui()
+    return MOCK.hui
+end
 
 -- ---------------------------------------------------------------- scene builder
 
@@ -227,6 +272,7 @@ function MOCK.build(opts)
     MOCK.env = {}
     MOCK.onTextChanged = nil
     MOCK.focus = nil
+    MOCK.hui = newInstance('Folder', 'gethui')
 
     if opts.config then
         MOCK.env.SantaLetterConfig = opts.config
@@ -280,6 +326,10 @@ function MOCK.build(opts)
     suggestion.Visible = false
     suggestion.Text = ''
 
+    local wishText = newInstance('TextLabel', 'WishInfo')
+    wishText.Parent = letter
+    wishText.Text = opts.wishStart or "You have 1 wish! Finish Santa's questline to earn another"
+
     -- hud/safezone/SelectEnchant/Inner/confirm -----------------------------
     local hud = newInstance('ScreenGui', 'hud')
     hud.Parent = pg
@@ -328,6 +378,7 @@ function MOCK.build(opts)
         santa = santa, letter = letter, main = mainBtn, secondary = secBtn,
         rod = rodInput, sign = sign, suggestion = suggestion,
         confirm = confirm, pcFrame = pcFrame, options = options, pcBody = pcBody,
+        wishText = wishText,
     }
 
     -- behaviours ------------------------------------------------------------
@@ -383,6 +434,22 @@ function MOCK.build(opts)
         return b
     end
 
+    -- efek setelah "Send Letter" beneran ditekan (simulasi kondisi game asli):
+    --   afterClaim = 'zero' (default) -> teks wish jadi "You have 0 wishes!..."
+    --   afterClaim = 'gui_gone'        -> ScreenGui SantaLetter hilang
+    --   afterClaim = 'stale'           -> teks wish nggak berubah (buat tes unconfirmed)
+    local function afterSend()
+        SIM.sendPresses = SIM.sendPresses + 1
+        SIM.usedWish = true
+        pcFrame.Visible = false
+        local mode = opts.afterClaim or 'zero'
+        if mode == 'zero' then
+            wishText.Text = "You have 0 wishes! Finish Santa's questline to earn another"
+        elseif mode == 'gui_gone' then
+            santa:Destroy()
+        end
+    end
+
     connect(sign, function()
         SIM.signPresses = SIM.signPresses + 1
         pcBody.Text = opts.promptBody or 'Send Halibut Harpoon to Santa Claus?'
@@ -390,20 +457,12 @@ function MOCK.build(opts)
         pcFrame.Visible = true
 
         if opts.noWish then
-            addOption('Send Letter', function()
-                SIM.sendPresses = SIM.sendPresses + 1
-                SIM.usedWish = true
-                pcFrame.Visible = false
-            end)
+            addOption('Send Letter', afterSend)
         else
             addOption('Wish Anyways', function()
                 SIM.wishPresses = SIM.wishPresses + 1
                 clearOptions()
-                addOption('Send Letter', function()
-                    SIM.sendPresses = SIM.sendPresses + 1
-                    SIM.usedWish = true
-                    pcFrame.Visible = false
-                end)
+                addOption('Send Letter', afterSend)
             end)
         end
     end, opts.signSignal)

@@ -1,5 +1,5 @@
 -- Alur yang nggak ada "Wish Anyways": SIGN langsung "Send Letter".
-SCENARIO = { noWish = true }
+SCENARIO = { config = { autoRun = true }, noWish = true }
 EXPECT = {
     result = 'done',
     usedWish = true,

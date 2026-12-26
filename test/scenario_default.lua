@@ -1,4 +1,4 @@
-SCENARIO = {}
+SCENARIO = { config = { autoRun = true } }
 EXPECT = {
     result = 'done',
     usedWish = true,

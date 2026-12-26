@@ -1,5 +1,5 @@
 -- dryRun: semua langkah sampai siap, SIGN nggak ditekan.
-SCENARIO = { config = { dryRun = true } }
+SCENARIO = { config = { dryRun = true, autoRun = true } }
 EXPECT = {
     result = 'dry-run',
     usedWish = false,

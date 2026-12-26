@@ -1,5 +1,5 @@
 -- Slot Main sudah terisi dari sesi sebelumnya: harus di-skip (nggak buka SelectEnchant lagi).
-SCENARIO = { prefillMain = 'Wormhole' }
+SCENARIO = { config = { autoRun = true }, prefillMain = 'Wormhole' }
 EXPECT = {
     result = 'done',
     usedWish = true,
