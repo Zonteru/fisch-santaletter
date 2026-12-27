@@ -240,6 +240,11 @@ task = {
     wait = function(t) MOCK.now = MOCK.now + (t or 0) end,
     spawn = function(fn, ...) fn(...) end,
     defer = function(fn, ...) fn(...) end,
+    -- task.delay: dijalankan manual sama driver lewat MOCK.delayed (mock nggak punya scheduler)
+    delay = function(t, fn)
+        MOCK.delayed = MOCK.delayed or {}
+        MOCK.delayed[#MOCK.delayed + 1] = { at = MOCK.now + (t or 0), fn = fn }
+    end,
 }
 
 -- ---------------------------------------------------------------- game / services
@@ -273,6 +278,7 @@ function MOCK.build(opts)
     MOCK.env = {}
     MOCK.onTextChanged = nil
     MOCK.focus = nil
+    MOCK.delayed = {}
     MOCK.hui = newInstance('Folder', 'gethui')
 
     if opts.config then

@@ -82,7 +82,7 @@ Status juga bisa dibaca dari kode: `getgenv().SantaAuto` (`status`, `wish`, `bef
 |---|---|
 | `santa_letter.lua` | script v3: menu + toggle + deteksi wish (paste → EXECUTE / loadstring) |
 | `loader.lua` | one-liner `loadstring` |
-| `test/` | mock datamodel + 16 scenario (`luau.exe`) |
+| `test/` | mock datamodel + 17 scenario (`luau.exe`) |
 | `test/last_run.txt` | log run terakhir (di-ignore git) |
 
 ## Config (opsional, sebelum loadstring)
@@ -93,11 +93,28 @@ getgenv().SantaLetterConfig = {
     dryRun = false,    -- checkbox Dry run saat menu dibuat
     autoRun = false,   -- true = langsung jalan sekali saat load (perilaku v2)
     claimTimeout = 12, -- detik nunggu bukti wish terklaim setelah Send Letter
+    playerWait = 45,   -- detik nunggu LocalPlayer/PlayerGui kalau di-load sebelum game siap
     verbose = true,
 }
 ```
 
 `autoRun = false` (default): script cuma bikin menu, nunggu toggle diklik.
+
+## Kalau menu kadang nggak kebuka
+
+- Script di-load pas game belum siap (masih loading / baru join / lagi teleport)? Dulu langsung
+  `assert` mati di `LocalPlayer`/`PlayerGui`, jadi menu nggak pernah dibikin. Sekarang script
+  **nunggu dulu** sampai `playerWait` detik (default 45) + log `LocalPlayer belum ada — nunggu masuk
+  game dulu...` di console. Kalau tetap nggak ketemu, baru muncul pesan error yang jelas.
+- Menu dicoba dibikin di `gethui()` → `CoreGui` → `PlayerGui` (root pertama yang berhasil); kalau
+  pembuatan menu error di satu root, otomatis pindah ke root berikutnya + dicoba ulang sampai 3x.
+- Kalau menu udah muncul tapi kehapus/dicabut dari layar sama game (respawn / teleport / cleanup),
+  **watchdog** ngecek tiap 2 detik: menu dibikin ulang + semua handler (toggle, dry run, min, cek
+  ulang, drag) disambungin lagi, label wish/status dikembalikan ke state terakhir. Kalau cuma
+  `Enabled`-nya ke-disable, dinyalain lagi tanpa rebuild. (Watchdog pakai `task.delay`, jadi cuma
+  aktif di Roblox asli.)
+- Kalau masih nggak muncul: cek console Delta — ada log `[SantaAuto]` yang nyebut penyebabnya
+  (`LocalPlayer belum ada`, `PlayerGui tidak ketemu`, `Gagal bikin menu: ...`).
 
 ## Alur
 
@@ -146,15 +163,20 @@ powershell -ExecutionPolicy Bypass -File .\run.ps1
   `menu_unknown` (teks wish nggak kebaca → tetap jalan → terverifikasi setelah kirim), `drag`
   (geser menu lewat title bar: mouse + touch, clamp kanan/kiri/atas/bawah, klik kanan nggak
   mulai drag, saat dilipat clamp pakai tinggi title bar, posisi tersimpan di
-  `env.SantaAutoMenuPos`).
+  `env.SantaAutoMenuPos`), `watchdog` (menu dihapus di tengah jalan → tick `task.delay` bikin
+  ulang menu baru, label wish/status ke-restore, listener drag ke-connect ulang, toggle masih
+  jalan penuh; `Enabled=false` → dinyalain lagi tanpa rebuild).
 - Mock meniru live: teks wish ada di `Letter/Status`, pakai rich text `<b>1</b>`, dan kosong sampai
   letter dibuka.
 - `run.ps1` juga nolak kalau script masih nyentuh `VirtualInputManager` / `SendMouseButton` /
   `AbsolutePosition`.
 
-## Status / catatan live (26 Des 2026)
+## Status / catatan live (26–27 Des 2026)
 
-- **Mock test: lulus semua** (16 scenario, 0 fail).
+- **Mock test: lulus semua** (17 scenario, 0 fail).
+- **27 Des — hardening "menu kadang nggak kebuka"**: bootstrap nunggu LocalPlayer/PlayerGui
+  (nggak langsung assert), menu fallback gethui → CoreGui → PlayerGui + retry 3x, dan watchdog
+  yang bikin ulang menu kalau kehapus game. Belum dites live (nunggu hasil tes user).
 - **Live di Delta/MuMu**: 1 wish dipakai buat tes penuh — buka letter → isi rod → enchant → SIGN →
   Wish Anyways → Send Letter → **wish benar-benar terkirim** (letter reset, `Status` berubah jadi
   teks "Wish Ticket"). Setelah itu reload script → menu baca `Wish: sudah diklaim (0)` dan toggle

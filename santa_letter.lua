@@ -12,6 +12,12 @@
         - tombol "–" di title bar buat lipat menu
         - title bar bisa digeser (drag mouse/touch) buat pindahin menu; posisi diingat di
           getgenv().SantaAutoMenuPos, jadi nggak balik ke pojok tiap loadstring ulang
+    * Bootstrap tahan banting (biar menu nggak gagal kebuka):
+        - kalau di-load sebelum game siap (loading / teleport / baru join), tunggu LocalPlayer
+          & PlayerGui dulu (maks CONFIG.playerWait, default 45 dtk) — nggak langsung assert mati
+        - menu dicoba di gethui() -> CoreGui -> PlayerGui (root pertama yang berhasil)
+        - kalau menu dihapus/dicabut dari layar sama game (respawn/teleport/cleanup), watchdog
+          bikin ulang menu + sambungin lagi handler-nya (cek 2 dtk sekali, lewat task.delay)
     * Deteksi SEBELUM jalan (pas toggle ditekan):
         baca teks wish di GUI SantaLetter (contoh: "You have 1 wish!")
           - ada wish (>=1)      -> jalan
@@ -62,6 +68,7 @@ local CONFIG = {
     probeWait = 2.0,       -- nunggu SantaLetter muncul sebelum baca wish
     claimTimeout = 12,     -- batas nunggu bukti wish terklaim setelah Send Letter
     claimPoll = 0.25,
+    playerWait = 45,       -- batas nunggu LocalPlayer/PlayerGui kalau di-load sebelum game siap
 }
 
 do
@@ -85,16 +92,40 @@ local function log(x)
     end
 end
 
+-- Bootstrap: kalau script di-load pas game belum siap (loading / teleport / baru join),
+-- tunggu LocalPlayer & PlayerGui dulu — jangan langsung assert mati (menu nggak kebuka).
 local Players = game:GetService('Players')
 local lp = Players.LocalPlayer
-assert(lp, '[SantaAuto] LocalPlayer belum ada — masuk game dulu')
+local pg = nil
 
-local pg = lp:WaitForChild('PlayerGui', 10)
-assert(pg, '[SantaAuto] PlayerGui tidak ketemu')
+do
+    local waitSec = tonumber(CONFIG.playerWait) or 45
+    if not lp then
+        log('LocalPlayer belum ada — nunggu masuk game dulu (maks ' .. tostring(waitSec) .. ' dtk)...')
+        local deadline = os.clock() + waitSec
+        while not lp and os.clock() < deadline do
+            task.wait(0.25)
+            lp = Players.LocalPlayer
+        end
+    end
+    assert(lp, '[SantaAuto] LocalPlayer belum ada — masuk game dulu, baru loadscript')
+
+    local deadline = os.clock() + math.max(10, waitSec)
+    while not pg and os.clock() < deadline do
+        local ok1, res1 = pcall(function() return lp:FindFirstChild('PlayerGui') end)
+        if ok1 and res1 then pg = res1 end
+        if not pg then
+            local ok2, res2 = pcall(function() return lp:WaitForChild('PlayerGui', 0.5) end)
+            if ok2 and res2 then pg = res2 end
+        end
+        if not pg then task.wait(0.25) end
+    end
+    assert(pg, '[SantaAuto] PlayerGui tidak ketemu — tunggu game selesai loading, lalu loadscript lagi')
+end
 
 local STATE = {
     status = 'idle',       -- idle | running | done | dry-run | blocked | error
-    message = 'Siap',
+    message = 'idle',
     wish = nil,            -- hasil baca wish terakhir
     before = nil,          -- hasil baca wish sebelum run
     claim = nil,           -- 'claimed' | 'unconfirmed' | nil
@@ -593,36 +624,40 @@ local function tryMk(cls, props, parent)
     return nil
 end
 
-local function findGuiRoot()
+-- Daftar root GUI yang bisa dipakai (urutan prioritas): gethui() -> CoreGui -> PlayerGui.
+local function candidateRoots()
+    local roots, seen = {}, {}
+    local function add(r)
+        if r and not seen[r] then
+            seen[r] = true
+            roots[#roots + 1] = r
+        end
+    end
     local ok, hui = pcall(function()
         if type(gethui) == 'function' then return gethui() end
         return nil
     end)
-    if ok and hui then return hui end
+    if ok then add(hui) end
     local ok2, cg = pcall(function() return game:GetService('CoreGui') end)
-    if ok2 and cg then return cg end
-    return pg
+    if ok2 then add(cg) end
+    add(pg)
+    return roots
 end
 
-local function destroyOldGui()
-    -- lepas listener input (UserInputService) dari instance lama
+local function disconnectInputConns()
     if type(env.SantaAutoMenuConns) == 'table' then
         for _, c in ipairs(env.SantaAutoMenuConns) do
             pcall(function() c:Disconnect() end)
         end
     end
     env.SantaAutoMenuConns = {}
+end
 
-    local roots = { pg }
-    local ok, hui = pcall(function()
-        if type(gethui) == 'function' then return gethui() end
-        return nil
-    end)
-    if ok and hui and hui ~= pg then roots[#roots + 1] = hui end
-    local ok2, cg = pcall(function() return game:GetService('CoreGui') end)
-    if ok2 and cg and cg ~= pg and cg ~= hui then roots[#roots + 1] = cg end
+local function destroyOldGui()
+    -- lepas listener input (UserInputService) dari instance lama
+    disconnectInputConns()
 
-    for _, root in ipairs(roots) do
+    for _, root in ipairs(candidateRoots()) do
         local ok3, old = pcall(function() return root:FindFirstChild('SantaAutoMenu') end)
         if ok3 and old then pcall(function() old:Destroy() end) end
     end
@@ -632,14 +667,16 @@ local function destroyOldGui()
     end
 end
 
-local function installMenu()
+-- Bangun menu di dalam ScreenGui yang belum di-parent; Parent di-set di akhir biar kalau gagal
+-- di tengah nggak ninggalin GUI setengah jadi dan bisa fallback ke root lain.
+local function buildMenu(root)
     local sg = mk('ScreenGui', {
         Name = 'SantaAutoMenu',
         ResetOnSpawn = false,
         DisplayOrder = 99999,
         IgnoreGuiInset = true,
         Enabled = true,
-    }, findGuiRoot())
+    })
 
     local posX, posY = 14, 90
     do
@@ -800,31 +837,54 @@ local function installMenu()
     }, body)
     tryMk('UICorner', { CornerRadius = UDim.new(0, 6) }, refresh)
 
-    return {
+    local uiTable = {
         sg = sg, panel = panel, body = body, min = min, title = titleLabel,
         wishLabel = wishLabel, statusLabel = statusLabel,
         toggle = toggle, knob = knob, toggleState = toggleState,
         dryBox = dryBox, refresh = refresh,
     }
+    sg.Parent = root
+    return uiTable
+end
+
+-- Coba semua root (gethui -> CoreGui -> PlayerGui); pakai root pertama yang berhasil.
+local function installMenu()
+    local errs = {}
+    for _, root in ipairs(candidateRoots()) do
+        local ok, res = pcall(buildMenu, root)
+        if ok and res then return res end
+        errs[#errs + 1] = tostring(res)
+    end
+    return nil, table.concat(errs, ' | ')
 end
 
 destroyOldGui()
-local ui = installMenu()
+
+local ui, uiErr
+for attempt = 1, 3 do
+    ui, uiErr = installMenu()
+    if ui then break end
+    log('Gagal bikin menu (percobaan ' .. attempt .. '): ' .. tostring(uiErr))
+    task.wait(0.4)
+end
+assert(ui, '[SantaAuto] Gagal bikin menu: ' .. tostring(uiErr))
 
 -- Pindahin menu: tekan & geser TitleBar (label Title) pakai mouse / touch.
-local function viewportSize()
+local function viewportSize(u)
+    u = u or ui
     local ok, cam = pcall(function() return workspace.CurrentCamera end)
     if ok and cam then
         local ok2, vs = pcall(function() return cam.ViewportSize end)
         if ok2 and vs and vs.X and vs.Y then return vs.X, vs.Y end
     end
-    local ok3, sz = pcall(function() return ui.sg.AbsoluteSize end)
+    local ok3, sz = pcall(function() return u.sg.AbsoluteSize end)
     if ok3 and sz and sz.X and sz.Y then return sz.X, sz.Y end
     return nil, nil
 end
 
-local function installDrag()
-    if not (ui.title and ui.title.InputBegan) then return end
+local function installDrag(u)
+    u = u or ui
+    if not (u.title and u.title.InputBegan) then return end
     local uis = game:GetService('UserInputService')
     if not (uis and uis.InputChanged and uis.InputEnded) then return end
 
@@ -839,7 +899,7 @@ local function installDrag()
 
     local drag = nil -- { input = InputObject, sx, sy = posisi awal, bx, by = posisi panel }
 
-    track(ui.title.InputBegan, function(input)
+    track(u.title.InputBegan, function(input)
         local t = input and input.UserInputType
         if t ~= Enum.UserInputType.MouseButton1 and t ~= Enum.UserInputType.Touch then return end
         if not input.Position then return end
@@ -847,8 +907,8 @@ local function installDrag()
             input = input,
             sx = input.Position.X,
             sy = input.Position.Y,
-            bx = ui.panel.Position.X.Offset,
-            by = ui.panel.Position.Y.Offset,
+            bx = u.panel.Position.X.Offset,
+            by = u.panel.Position.Y.Offset,
         }
     end)
 
@@ -858,13 +918,13 @@ local function installDrag()
         if not p then return end
         local px = drag.bx + (p.X - drag.sx)
         local py = drag.by + (p.Y - drag.sy)
-        local h = ui.body.Visible and PANEL_H or TITLE_H
-        local vw, vh = viewportSize()
+        local h = u.body.Visible and PANEL_H or TITLE_H
+        local vw, vh = viewportSize(u)
         if vw and vh then
             px = math.clamp(px, 0, math.max(0, vw - PANEL_W))
             py = math.clamp(py, 0, math.max(0, vh - h))
         end
-        ui.panel.Position = UDim2.fromOffset(px, py)
+        u.panel.Position = UDim2.fromOffset(px, py)
         env.SantaAutoMenuPos = { x = px, y = py }
     end)
 
@@ -872,7 +932,6 @@ local function installDrag()
         if drag and input == drag.input then drag = nil end
     end)
 end
-pcall(installDrag)
 
 local dryRunState = CONFIG.dryRun and true or false
 
@@ -1148,35 +1207,91 @@ end
 
 -- ---------------------------------------------------------------- wiring
 
-ui.toggle.MouseButton1Click:Connect(function()
-    if STATE.running then return end
-    startRun(dryRunState)
-end)
+local function bindUI(u)
+    u.toggle.MouseButton1Click:Connect(function()
+        if STATE.running then return end
+        startRun(dryRunState)
+    end)
 
-ui.dryBox.MouseButton1Click:Connect(function()
-    if STATE.running then return end
-    dryRunState = not dryRunState
+    u.dryBox.MouseButton1Click:Connect(function()
+        if STATE.running then return end
+        dryRunState = not dryRunState
+        paintDry()
+    end)
+
+    u.min.MouseButton1Click:Connect(function()
+        local open = not u.body.Visible
+        u.body.Visible = open
+        u.panel.Size = UDim2.fromOffset(PANEL_W, open and PANEL_H or TITLE_H)
+        u.min.Text = open and '–' or '+'
+    end)
+
+    u.refresh.MouseButton1Click:Connect(function()
+        local ok, w = pcall(refreshWishUI, 0)
+        if ok then
+            log('Status wish: ' .. describeWish(w))
+        else
+            log('Cek ulang gagal: ' .. tostring(w))
+        end
+    end)
+
     paintDry()
-end)
+    paintRunning(STATE.running)
+    if STATE.wish then pcall(paintWish, STATE.wish) end
+    if STATE.message then u.statusLabel.Text = 'Status: ' .. tostring(STATE.message) end
+    pcall(installDrag, u)
+end
 
-ui.min.MouseButton1Click:Connect(function()
-    local open = not ui.body.Visible
-    ui.body.Visible = open
-    ui.panel.Size = UDim2.fromOffset(PANEL_W, open and PANEL_H or TITLE_H)
-    ui.min.Text = open and '–' or '+'
-end)
+bindUI(ui)
 
-ui.refresh.MouseButton1Click:Connect(function()
-    local ok, w = pcall(refreshWishUI, 0)
-    if ok then
-        log('Status wish: ' .. describeWish(w))
-    else
-        log('Cek ulang gagal: ' .. tostring(w))
+-- Jaga-jaga kalau menu dihapus/dicabut dari layar sama game (respawn / teleport / cleanup):
+-- cek berkala, bikin ulang + sambungin lagi handler-nya. task.delay cuma ada di Roblox asli,
+-- jadi di mock (luau CLI) watchdog ini nggak jalan.
+local function menuAlive(u)
+    local ok, alive = pcall(function()
+        return u ~= nil and u.sg ~= nil and u.sg.Parent ~= nil
+    end)
+    return ok and alive
+end
+
+local function rebuildMenu()
+    if env.SantaAutoToken ~= token then return false end
+    local old = ui
+    local newUi, err
+    for attempt = 1, 3 do
+        newUi, err = installMenu()
+        if newUi then break end
+        task.wait(0.4)
     end
-end)
+    if not newUi then
+        log('Menu hilang & gagal dibikin ulang: ' .. tostring(err))
+        return false
+    end
+    disconnectInputConns()
+    ui = newUi
+    pcall(function() if old and old.sg then old.sg:Destroy() end end)
+    pcall(bindUI, ui)
+    log('Menu dibuat ulang (sebelumnya hilang dari layar)')
+    return true
+end
 
-paintDry()
-paintRunning(false)
+local function startMenuWatchdog()
+    if type(task.delay) ~= 'function' then return end
+    local function tick()
+        if env.SantaAutoToken ~= token then return end
+        if menuAlive(ui) then
+            pcall(function()
+                if ui.sg.Enabled ~= true then ui.sg.Enabled = true end
+            end)
+        else
+            pcall(rebuildMenu)
+        end
+        if env.SantaAutoToken == token then
+            task.delay(2, tick)
+        end
+    end
+    task.delay(2, tick)
+end
 
 task.spawn(function()
     local ok, w = pcall(refreshWishUI, 5)
@@ -1190,4 +1305,6 @@ if CONFIG.autoRun then
         startRun(dryRunState)
     end)
 end
+
+startMenuWatchdog()
 
